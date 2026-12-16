@@ -1,5 +1,6 @@
 import json
 import os
+import time
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
@@ -38,6 +39,51 @@ def _format_files_with_line_numbers(files: list[dict]) -> str:
         )
         sections.append(f"=== FILE: {f['path']} ===\n{numbered_lines}")
     return "\n\n".join(sections)
+
+
+def _build_static_fallback_report(static_findings: list[dict]) -> dict:
+    """
+    Graceful degradation: if Gemini is temporarily overloaded (503/429),
+    return deterministic Regex + Bandit findings in the exact AuditReport schema
+    instead of failing the request.
+    """
+    weights = {"CRITICAL": 25, "HIGH": 15, "MEDIUM": 8, "LOW": 3}
+    penalty = 0
+    issues = []
+
+    for f in static_findings:
+        sev = f.get("severity", "MEDIUM").upper()
+        penalty += weights.get(sev, 5)
+        is_secret = f.get("source") == "regex"
+
+        issues.append({
+            "file": f["file"],
+            "line": f["line"],
+            "severity": sev,
+            "category": "Hardcoded Secret" if is_secret else "Static Security Flaw",
+            "source": f["source"],
+            "title": f"{f['rule_id']}: {f['message'][:65]}",
+            "explanation": (
+                f"{f['message']} (Returned by deterministic static engine while "
+                "Gemini AI experienced temporary high demand.)"
+            ),
+            "vulnerable_code": f.get("snippet", ""),
+            "fixed_code": (
+                "# Load sensitive credentials via os.getenv(...) instead of hardcoding."
+                if is_secret
+                else "# Replace unsafe call with parameterized queries or safe library equivalents."
+            ),
+        })
+
+    score = max(5, 100 - penalty) if issues else 100
+    return {
+        "security_score": score,
+        "executive_summary": (
+            f"Gemini AI experienced temporary high demand (503). Returned {len(issues)} "
+            "verified deterministic finding(s) from Regex & Bandit without downtime."
+        ),
+        "issues": issues,
+    }
 
 
 def run_ai_audit(files: list[dict], static_findings: list[dict]) -> dict:
@@ -83,63 +129,33 @@ Your tasks:
 {formatted_code}
 """
 
-    # Primary general-purpose model with free-tier access, plus a fast fallback
     candidate_models = ["gemini-4-hydrogen", "gemini-3.5-flash-lite"]
     last_error = None
 
-    for model_name in candidate_models:
-        try:
-            response = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=AuditReport,
-                ),
-            )
-            if response.parsed is not None:
-                return response.parsed.model_dump()
-            return json.loads(response.text)
-        except Exception as e:
-            last_error = e
-            print(f"Model {model_name} unavailable ({e}), trying fallback...")
+    # Retry across models with short backoff to ride out brief 503 demand spikes
+    for attempt in range(2):
+        for model_name in candidate_models:
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=AuditReport,
+                    ),
+                )
+                if response.parsed is not None:
+                    return response.parsed.model_dump()
+                return json.loads(response.text)
+            except Exception as e:
+                last_error = e
+                print(f"Attempt {attempt + 1} - {model_name} unavailable ({e}), retrying...")
+                time.sleep(2 * (attempt + 1))
 
-    raise RuntimeError(f"All Gemini models failed during audit: {last_error}")
+    # Graceful fallback for temporary overload (503 / 429) so the API stays 200 OK
+    err_str = str(last_error)
+    if any(code in err_str for code in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED")):
+        print("All AI models temporarily overloaded; using deterministic static fallback.")
+        return _build_static_fallback_report(static_findings)
 
-
-# Standalone test using intentional dummy vulnerabilities + Day 3 static scanner
-if __name__ == "__main__":
-    from backend.static_scanner import scan_files
-
-    fake_key = "AIzaSy" + "DummyTestKey123456789012345678901"
-    sample_code = f'''import sqlite3
-import subprocess
-
-API_KEY = "{fake_key}"
-
-def get_user_by_email(db_path, email):
-    conn = sqlite3.connect(db_path)
-    cursor = conn.cursor()
-    query = f"SELECT id, username FROM users WHERE email = '{{email}}'"
-    cursor.execute(query)
-    return cursor.fetchone()
-
-def ping_host(host):
-    subprocess.Popen(f"ping -c 1 {{host}}", shell=True)
-'''
-
-    test_files = [{"path": "user_service.py", "content": sample_code}]
-    print("[1/2] Running deterministic static scanner...")
-    static_alerts = scan_files(test_files)
-    print(f"      Static scanner caught {len(static_alerts)} raw alert(s).")
-
-    print("[2/2] Running Gemini AI review & patch generation...")
-    report = run_ai_audit(test_files, static_alerts)
-
-    print(f"\nSecurity Score: {report['security_score']}/100")
-    print(f"Summary: {report['executive_summary']}\n")
-
-    for idx, issue in enumerate(report["issues"], start=1):
-        print(f"{idx}. [{issue['severity']}] {issue['title']} ({issue['file']}:{issue['line']}) [{issue['source']}]")
-        print(f"   Why: {issue['explanation']}")
-        print(f"   Fix:\n{issue['fixed_code']}\n")
+    raise RuntimeError(f"Gemini audit failed: {last_error}")
