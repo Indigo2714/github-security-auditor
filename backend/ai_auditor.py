@@ -9,6 +9,12 @@ from pydantic import BaseModel
 # Load GEMINI_API_KEY from your local .env file
 load_dotenv()
 
+# Timeout and retry budget so 503 spikes fall back cleanly before Streamlit's 120s limit
+PER_CALL_TIMEOUT_MS = 30_000  # 30 seconds per model request
+PER_CALL_TIMEOUT_SEC = PER_CALL_TIMEOUT_MS / 1000
+MAX_TOTAL_AI_SECONDS = 85     # Overall budget for all AI attempts
+RETRY_SLEEP_SECONDS = 2       # Brief pause between full retry rounds
+
 
 # Strict JSON schemas so Gemini returns predictable fields for our API & UI
 class CodeIssue(BaseModel):
@@ -41,9 +47,43 @@ def _format_files_with_line_numbers(files: list[dict]) -> str:
     return "\n\n".join(sections)
 
 
-def _build_static_fallback_report(static_findings: list[dict]) -> dict:
+def _is_auth_error(exc: Exception) -> bool:
+    """Returns True for configuration/auth errors where retrying won't help."""
+    err_upper = str(exc).upper()
+    return any(
+        token in err_upper
+        for token in ("401", "403", "API_KEY_INVALID", "PERMISSION_DENIED")
+    )
+
+
+def _is_transient_error(exc: Exception) -> bool:
+    """Returns True for temporary overload, quota, network, or timeout errors."""
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    err_upper = str(exc).upper()
+    return any(
+        token in err_upper
+        for token in (
+            "503",
+            "429",
+            "504",
+            "500",
+            "UNAVAILABLE",
+            "RESOURCE_EXHAUSTED",
+            "DEADLINE_EXCEEDED",
+            "TIMEOUT",
+            "TIMED OUT",
+            "OVERLOADED",
+        )
+    )
+
+
+def _build_static_fallback_report(
+    static_findings: list[dict],
+    reason: str = "temporary high demand or timeout",
+) -> dict:
     """
-    Graceful degradation: if Gemini is temporarily overloaded (503/429),
+    Graceful degradation: if Gemini is temporarily overloaded (503/429) or times out,
     return deterministic Regex + Bandit findings in the exact AuditReport schema
     instead of failing the request.
     """
@@ -65,7 +105,7 @@ def _build_static_fallback_report(static_findings: list[dict]) -> dict:
             "title": f"{f['rule_id']}: {f['message'][:65]}",
             "explanation": (
                 f"{f['message']} (Returned by deterministic static engine while "
-                "Gemini AI experienced temporary high demand.)"
+                f"Gemini AI experienced {reason}.)"
             ),
             "vulnerable_code": f.get("snippet", ""),
             "fixed_code": (
@@ -79,7 +119,7 @@ def _build_static_fallback_report(static_findings: list[dict]) -> dict:
     return {
         "security_score": score,
         "executive_summary": (
-            f"Gemini AI experienced temporary high demand (503). Returned {len(issues)} "
+            f"Gemini AI experienced {reason}. Returned {len(issues)} "
             "verified deterministic finding(s) from Regex & Bandit without downtime."
         ),
         "issues": issues,
@@ -103,7 +143,14 @@ def run_ai_audit(files: list[dict], static_findings: list[dict]) -> dict:
             "issues": [],
         }
 
-    client = genai.Client()
+    # Disable hidden SDK retries (attempts=1) and enforce a 30s per-request timeout
+    # so our loop below cleanly controls fallback timing.
+    client = genai.Client(
+        http_options=types.HttpOptions(
+            timeout=PER_CALL_TIMEOUT_MS,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        )
+    )
     formatted_code = _format_files_with_line_numbers(files)
     static_json = json.dumps(static_findings, indent=2)
 
@@ -129,12 +176,24 @@ Your tasks:
 {formatted_code}
 """
 
-    candidate_models = ["gemini-4-hydrogen", "gemini-3.5-flash-lite"]
+    candidate_models = ["gemini-3.5-flash-lite", "gemini-4-hydrogen"]
+    start_time = time.monotonic()
+    deadline = start_time + MAX_TOTAL_AI_SECONDS
     last_error = None
+    saw_transient_error = False
 
-    # Retry across models with short backoff to ride out brief 503 demand spikes
+    # Try each model quickly with a bounded overall wall-clock budget
     for attempt in range(2):
         for model_name in candidate_models:
+            remaining = deadline - time.monotonic()
+            if remaining < PER_CALL_TIMEOUT_SEC:
+                elapsed = time.monotonic() - start_time
+                print(
+                    f"[{elapsed:.1f}s] AI time budget nearly reached "
+                    f"({remaining:.1f}s left); switching to static fallback."
+                )
+                return _build_static_fallback_report(static_findings)
+
             try:
                 response = client.models.generate_content(
                     model=model_name,
@@ -144,18 +203,34 @@ Your tasks:
                         response_schema=AuditReport,
                     ),
                 )
+                elapsed = time.monotonic() - start_time
                 if response.parsed is not None:
+                    print(f"[{elapsed:.1f}s] Audit succeeded with {model_name}.")
                     return response.parsed.model_dump()
+                if not response.text:
+                    raise ValueError(f"{model_name} returned an empty response.")
+                print(f"[{elapsed:.1f}s] Audit succeeded with {model_name} (JSON text).")
                 return json.loads(response.text)
             except Exception as e:
                 last_error = e
-                print(f"Attempt {attempt + 1} - {model_name} unavailable ({e}), retrying...")
-                time.sleep(2 * (attempt + 1))
+                elapsed = time.monotonic() - start_time
 
-    # Graceful fallback for temporary overload (503 / 429) so the API stays 200 OK
-    err_str = str(last_error)
-    if any(code in err_str for code in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED")):
-        print("All AI models temporarily overloaded; using deterministic static fallback.")
+                # Fail fast on invalid API keys or permission issues
+                if _is_auth_error(e):
+                    raise RuntimeError(f"Gemini authentication failed: {e}") from e
+
+                if _is_transient_error(e):
+                    saw_transient_error = True
+
+                print(f"[{elapsed:.1f}s] Attempt {attempt + 1} - {model_name} failed ({e}).")
+
+        # Only pause before a second full round if enough budget remains
+        if attempt == 0 and (deadline - time.monotonic()) >= (PER_CALL_TIMEOUT_SEC + RETRY_SLEEP_SECONDS):
+            time.sleep(RETRY_SLEEP_SECONDS)
+
+    # Graceful fallback for temporary overload (503/429), 500/504, or timeouts
+    if saw_transient_error:
+        print("All AI models temporarily unavailable or timed out; using deterministic static fallback.")
         return _build_static_fallback_report(static_findings)
 
     raise RuntimeError(f"Gemini audit failed: {last_error}")
