@@ -1,7 +1,11 @@
 import json
 import os
+import time
+from urllib.parse import urlparse
+
 import requests
 import streamlit as st
+
 
 def get_default_backend_url() -> str:
     try:
@@ -10,6 +14,11 @@ def get_default_backend_url() -> str:
     except Exception:
         pass
     return os.getenv("BACKEND_URL", "http://127.0.0.1:8000").strip().rstrip("/")
+
+
+def is_local_url(url: str) -> bool:
+    hostname = urlparse(url).hostname
+    return hostname in {"127.0.0.1", "localhost", "::1"}
 
 
 DEFAULT_BACKEND_URL = get_default_backend_url()
@@ -27,6 +36,14 @@ st.set_page_config(
     page_icon="🛡️",
     layout="wide",
 )
+
+
+def issue_sort_key(item: dict) -> tuple:
+    return (
+        SEVERITY_ORDER.get(str(item.get("severity", "")).upper(), 99),
+        str(item.get("file", "")),
+        int(item.get("line") or 0),
+    )
 
 
 def guess_language(filename: str) -> str | None:
@@ -60,7 +77,9 @@ def build_markdown_report(report: dict) -> str:
         "",
     ]
 
-    for idx, issue in enumerate(report.get("issues", []), start=1):
+    sorted_issues = sorted(report.get("issues", []), key=issue_sort_key)
+
+    for idx, issue in enumerate(sorted_issues, start=1):
         file_path = issue.get("file", "unknown")
         line_no = issue.get("line")
         location = f"{file_path}:{line_no}" if line_no else file_path
@@ -89,13 +108,48 @@ def build_markdown_report(report: dict) -> str:
 
 
 def check_backend_health(backend_url: str) -> tuple[bool, str]:
-    try:
-        resp = requests.get(f"{backend_url.rstrip('/')}/health", timeout=5)
-        if resp.status_code == 200:
-            return True, "Backend online"
-        return False, f"Unexpected status {resp.status_code}"
-    except requests.exceptions.RequestException:
-        return False, "Backend unreachable — start FastAPI with uvicorn"
+    cleaned = backend_url.strip().rstrip("/")
+    if not cleaned.startswith(("http://", "https://")):
+        return False, "Backend URL must start with `http://` or `https://`."
+
+    url = f"{cleaned}/health"
+    local = is_local_url(cleaned)
+    timeout = 5 if local else 65
+    max_attempts = 1 if local else 2
+
+    for attempt in range(max_attempts):
+        try:
+            resp = requests.get(url, timeout=timeout)
+            if resp.status_code == 200:
+                return True, "Backend online"
+            if resp.status_code in (502, 503, 504) and attempt < max_attempts - 1:
+                time.sleep(4)
+                continue
+            if resp.status_code in (502, 503, 504):
+                return (
+                    False,
+                    f"Backend is still starting up (HTTP {resp.status_code}). "
+                    "Wait a few seconds and try again.",
+                )
+            return False, f"Unexpected status {resp.status_code}"
+        except requests.exceptions.Timeout:
+            return (
+                False,
+                "Backend took too long to respond — it may still be waking up. "
+                "Wait a moment and click Check Backend Status again.",
+            )
+        except requests.exceptions.RequestException:
+            if local:
+                return (
+                    False,
+                    "Local backend unreachable — start FastAPI with `uvicorn backend.main:app --reload`.",
+                )
+            return (
+                False,
+                "Could not reach the backend API. Verify the Backend URL and try again shortly.",
+            )
+
+    return False, "Could not reach the backend API."
 
 
 # --- Sidebar ---
@@ -104,19 +158,25 @@ with st.sidebar:
     backend_url = st.text_input(
         "FastAPI Backend URL",
         value=DEFAULT_BACKEND_URL,
-        help="Keep http://127.0.0.1:8000 for local testing, or paste your deployed Render URL later.",
+        help="Pre-configured for the live API. Override only if testing against a custom or local backend.",
     ).strip().rstrip("/")
 
     max_files = st.slider(
         "Max Files to Scan",
         min_value=1,
-        max_value=25,
+        max_value=20,
         value=10,
         help="Limits API usage and scan time on larger repositories.",
     )
 
     if st.button("Check Backend Status"):
-        ok, msg = check_backend_health(backend_url)
+        spinner_msg = (
+            "Checking local backend..."
+            if is_local_url(backend_url)
+            else "Contacting backend (free-tier servers may take ~30–60s to wake up after idle time)..."
+        )
+        with st.spinner(spinner_msg):
+            ok, msg = check_backend_health(backend_url)
         if ok:
             st.success(msg)
         else:
@@ -143,15 +203,22 @@ with st.form("audit_form"):
 
 if submitted:
     cleaned_url = repo_url.strip()
-    if not cleaned_url.startswith("https://github.com/"):
+    if not backend_url.startswith(("http://", "https://")):
+        st.error("Backend URL in the sidebar must start with `http://` or `https://`.")
+    elif not cleaned_url.startswith("https://github.com/"):
         st.warning("Enter a valid public GitHub URL starting with `https://github.com/`.")
     else:
-        with st.spinner("Fetching files, running Regex & Bandit, and triaging with Gemini AI..."):
+        audit_spinner = (
+            "Fetching files, running Regex & Bandit, and triaging with Gemini AI..."
+            if is_local_url(backend_url)
+            else "Running audit... (First request after idle time may take ~30–60s to wake the server.)"
+        )
+        with st.spinner(audit_spinner):
             try:
                 response = requests.post(
                     f"{backend_url}/audit",
                     json={"repo_url": cleaned_url, "max_files": max_files},
-                    timeout=120,
+                    timeout=150,
                 )
                 if response.status_code == 200:
                     st.session_state["audit_report"] = response.json()
@@ -162,12 +229,21 @@ if submitted:
                         detail = response.text
                     st.error(f"Audit failed (HTTP {response.status_code}): {detail}")
             except requests.exceptions.ConnectionError:
-                st.error(
-                    f"Could not connect to `{backend_url}`. Make sure FastAPI is running "
-                    "(`uvicorn backend.main:app --reload`) in another terminal."
-                )
+                if is_local_url(backend_url):
+                    st.error(
+                        f"Could not connect to `{backend_url}`. Make sure FastAPI is running "
+                        "(`uvicorn backend.main:app --reload`) in another terminal."
+                    )
+                else:
+                    st.error(
+                        "Could not reach the backend API right now. "
+                        "Wait a moment and try again, or verify the Backend URL in the sidebar."
+                    )
             except requests.exceptions.Timeout:
-                st.error("Request timed out after 120 seconds. Try lowering `Max Files to Scan`.")
+                st.error(
+                    "Request timed out after 150 seconds. If the server was waking up from idle, "
+                    "try running the audit again or lowering `Max Files to Scan`."
+                )
             except requests.exceptions.RequestException as exc:
                 st.error(f"Request error: {exc}")
 
@@ -251,13 +327,7 @@ if report:
             if str(item.get("severity", "UNKNOWN")).upper() in selected_severities
             and str(item.get("source", "unknown")) in selected_sources
         ]
-        filtered.sort(
-            key=lambda item: (
-                SEVERITY_ORDER.get(str(item.get("severity", "")).upper(), 99),
-                str(item.get("file", "")),
-                int(item.get("line") or 0),
-            )
-        )
+        filtered.sort(key=issue_sort_key)
 
         st.caption(f"Showing {len(filtered)} of {len(issues)} findings")
 
