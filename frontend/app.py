@@ -3,7 +3,16 @@ import os
 import requests
 import streamlit as st
 
-DEFAULT_BACKEND_URL = os.getenv("BACKEND_URL", "http://127.0.0.1:8000").rstrip("/")
+def get_default_backend_url() -> str:
+    try:
+        if "BACKEND_URL" in st.secrets:
+            return str(st.secrets["BACKEND_URL"]).strip().rstrip("/")
+    except Exception:
+        pass
+    return os.getenv("BACKEND_URL", "http://127.0.0.1:8000").strip().rstrip("/")
+
+
+DEFAULT_BACKEND_URL = get_default_backend_url()
 
 SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
 SEVERITY_ICONS = {

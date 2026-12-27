@@ -1,3 +1,5 @@
+import os
+
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -12,12 +14,19 @@ app = FastAPI(
     version="1.0.0",
 )
 
-# Allow frontend clients (like Streamlit) to communicate with this API
+# Comma-separated origins in production (e.g. https://your-app.streamlit.app), or "*" locally
+raw_origins = os.getenv("ALLOWED_ORIGINS", "*").strip()
+allowed_origins = (
+    ["*"]
+    if raw_origins == "*"
+    else [origin.strip().rstrip("/") for origin in raw_origins.split(",") if origin.strip()]
+)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
+    allow_origins=allowed_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -25,6 +34,16 @@ app.add_middleware(
 class AuditRequest(BaseModel):
     repo_url: str = Field(..., examples=["https://github.com/we45/Vulnerable-Flask-App"])
     max_files: int = Field(default=10, ge=1, le=20)
+
+
+@app.get("/")
+def root() -> dict:
+    return {
+        "service": "Autonomous GitHub Security & Bug Auditor",
+        "status": "ok",
+        "health": "/health",
+        "docs": "/docs",
+    }
 
 
 @app.get("/health")
